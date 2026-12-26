@@ -1,0 +1,47 @@
+﻿name: Build Crema PS4
+on:
+  workflow_dispatch:
+    inputs:
+      opt_level:
+        description: 'Optimization preset'
+        required: true
+        default: 'btver2-o3'
+        type: choice
+        options: ['baseline', 'btver2-o3', 'no-checkheap-thinlto']
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache toolchain & static libs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            /opt/ps4-cache
+          key: crema-ps4-${{ inputs.opt_level }}-${{ hashFiles('scripts/build-*.sh', 'toolchain/**') }}
+
+      - name: Build Crema (short stdout, full log archived)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p /opt/ps4-cache
+          if [ "${{ inputs.opt_level }}" = "no-checkheap-thinlto" ]; then
+            export EXTRA_CFLAGS="-march=btver2 -O3 -flto=thin"
+          elif [ "${{ inputs.opt_level }}" = "btver2-o3" ]; then
+            export EXTRA_CFLAGS="-march=btver2 -O3"
+          fi
+          bash scripts/build-cemu.sh > /tmp/build.log 2>&1 || { tail -n 35 /tmp/build.log; exit 1; }
+          bash scripts/check-eboot.sh | tail -n 20
+
+      - name: Upload full build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crema-build-log
+          path: /tmp/build.log
