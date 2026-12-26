@@ -5,7 +5,7 @@ on:
       opt_level:
         description: 'Optimization preset'
         required: true
-        default: 'btver2-o3'
+        default: 'no-checkheap-thinlto'
         type: choice
         options: ['baseline', 'btver2-o3', 'no-checkheap-thinlto']
 
@@ -18,37 +18,34 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Cache PacBrew, sysroot, Mesa & ccache
+      - name: Cache PacBrew & ccache
         uses: actions/cache@v4
         with:
           path: |
             /opt/pacbrew
-            /home/runner/cemups4-build
             ~/.cache/ccache
-          key: crema-full-v1-${{ inputs.opt_level }}-${{ hashFiles('scripts/build-*.sh', 'toolchain/**', 'patches/**') }}
+          key: crema-pacbrew-v3-${{ hashFiles('scripts/build-*.sh', 'toolchain/**') }}
 
-      - name: Install host tools + PacBrew OpenOrbis + LLVM 21
+      - name: Cache sysroot & libcxx
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/cemups4-build/sysroot
+          key: crema-sysroot-v3-${{ hashFiles('toolchain/**') }}
+
+      - name: Install tools, PacBrew & LLVM 21
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pacman-package-manager makepkg libarchive-tools \
-            build-essential autoconf libtool cmake ninja-build nasm git curl python3 \
-            python3-venv python3-mako meson glslang-tools lsb-release \
-            software-properties-common wget ccache pkg-config bison flex gperf
-          if ! command -v clang-21 >/dev/null 2>&1; then
-            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-            chmod +x /tmp/llvm.sh
-            sudo /tmp/llvm.sh 21
-            sudo apt-get install -y -qq lld-21
-          fi
-          if [ ! -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ]; then
-            echo -e "\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/" | sudo tee -a /etc/pacman.conf >/dev/null
-            sudo pacman -Sy --noconfirm
-            sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
-          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq pacman-package-manager makepkg libarchive-tools \
+            build-essential autoconf libtool cmake ninja-build nasm git curl aria2 python3 \
+            python3-venv python3-mako meson glslang-tools lsb-release software-properties-common wget ccache pkg-config bison flex gperf
+          command -v clang-21 >/dev/null || { wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh && chmod +x /tmp/llvm.sh && sudo /tmp/llvm.sh 21 && sudo apt-get install -y -qq lld-21; }
+          [ -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ] || {
+            printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/\n' | sudo tee -a /etc/pacman.conf >/dev/null
+            sudo pacman -Sy --noconfirm && sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
+          }
 
-      - name: Bootstrap cemups4-build & build Cemu (short stdout)
+      - name: Build sysroot & libcxx 21
         shell: bash
         run: |
           set -euo pipefail
@@ -56,38 +53,37 @@ jobs:
           export PS4_BUILD_ROOT="$HOME/cemups4-build"
           ln -sfn "$GITHUB_WORKSPACE" "$HOME/cemups4"
           mkdir -p "$PS4_BUILD_ROOT/src" "$PS4_BUILD_ROOT/build" "$PS4_BUILD_ROOT/out" "$PS4_BUILD_ROOT/logs"
+          [ -d "$PS4_BUILD_ROOT/sysroot" ] || bash toolchain/prepare-sysroot.sh
+          bash toolchain/build-libcxx.sh > /tmp/libcxx.log 2>&1 || { tail -n 20 /tmp/libcxx.log; exit 1; }
+          test -f "$PS4_BUILD_ROOT/sysroot/lib/libc++.a" -a -f "$PS4_BUILD_ROOT/sysroot/lib/libc++abi.a"
 
+      - name: Build deps, Mesa & Cemu
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/pacbrew/ps4/openorbis/ps4vars.sh
+          export PS4_BUILD_ROOT="$HOME/cemups4-build"
           {
-            # 1. Cemu source at pinned commit + PS4 patch
-            if [ ! -d "$PS4_BUILD_ROOT/src/Cemu/.git" ]; then
+            [ -d "$PS4_BUILD_ROOT/src/Cemu/.git" ] || {
               git clone --filter=blob:none https://github.com/cemu-project/Cemu.git "$PS4_BUILD_ROOT/src/Cemu"
               git -C "$PS4_BUILD_ROOT/src/Cemu" checkout cc6fea125a5d4f559c662d13c5f4af0b6dd0876f
               git -C "$PS4_BUILD_ROOT/src/Cemu" apply "$GITHUB_WORKSPACE/patches/cemu-ps4.patch"
-            fi
-
-            # 2. Sysroot & libc++ 21
-            [ -d "$PS4_BUILD_ROOT/sysroot" ] || bash toolchain/prepare-sysroot.sh
-            [ -f "$PS4_BUILD_ROOT/sysroot/lib/libc++.a" ] || bash toolchain/build-libcxx.sh
-
-            # 3. Deps & Mesa (if not already cached)
+            }
             bash scripts/build-deps.sh
             [ -d "$PS4_BUILD_ROOT/build/mesa" ] || bash scripts/build-mesa.sh
+            case "${{ inputs.opt_level }}" in
+              no-checkheap-thinlto) export EXTRA_CFLAGS="-march=btver2 -O3 -flto=thin" ;;
+              btver2-o3) export EXTRA_CFLAGS="-march=btver2 -O3" ;;
+            esac
+            bash scripts/configure-cemu.sh && bash scripts/build-cemu.sh
+          } > /tmp/build.log 2>&1 || { tail -n 20 /tmp/build.log; exit 1; }
+          bash scripts/check-eboot.sh | tail -n 10
 
-            # 4. Configure & build Cemu
-            if [ "${{ inputs.opt_level }}" = "no-checkheap-thinlto" ]; then
-              export EXTRA_CFLAGS="-march=btver2 -O3 -flto=thin"
-            elif [ "${{ inputs.opt_level }}" = "btver2-o3" ]; then
-              export EXTRA_CFLAGS="-march=btver2 -O3"
-            fi
-            bash scripts/configure-cemu.sh
-            bash scripts/build-cemu.sh
-          } > /tmp/build.log 2>&1 || { tail -n 35 /tmp/build.log; exit 1; }
-
-          bash scripts/check-eboot.sh | tail -n 20
-
-      - name: Upload full build log
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: crema-build-log
-          path: /tmp/build.log
+          name: crema-logs
+          path: |
+            /tmp/libcxx.log
+            /tmp/build.log
