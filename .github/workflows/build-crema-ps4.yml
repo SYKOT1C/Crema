@@ -18,19 +18,43 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Cache toolchain & static libs
+      - name: Cache PacBrew & ccache
         uses: actions/cache@v4
         with:
           path: |
+            /opt/pacbrew
             ~/.cache/ccache
-            /opt/ps4-cache
-          key: crema-ps4-${{ inputs.opt_level }}-${{ hashFiles('scripts/build-*.sh', 'toolchain/**') }}
+          key: crema-pacbrew-v1-${{ hashFiles('scripts/build-*.sh', 'toolchain/**') }}
+
+      - name: Install host tools + PacBrew OpenOrbis + LLVM 21
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pacman-package-manager makepkg libarchive-tools \
+            build-essential autoconf libtool cmake ninja-build nasm git curl python3 \
+            glslang-tools lsb-release software-properties-common wget ccache
+
+          # Install LLVM/Clang/lld 21
+          if ! command -v clang-21 >/dev/null 2>&1; then
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            chmod +x /tmp/llvm.sh
+            sudo /tmp/llvm.sh 21
+            sudo apt-get install -y -qq lld-21
+          fi
+
+          # Install PacBrew OpenOrbis if not restored from cache
+          if [ ! -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ]; then
+            echo -e "\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/" | sudo tee -a /etc/pacman.conf >/dev/null
+            sudo pacman -Sy --noconfirm
+            sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
+          fi
 
       - name: Build Crema (short stdout, full log archived)
         shell: bash
         run: |
           set -o pipefail
-          mkdir -p /opt/ps4-cache
+          source /opt/pacbrew/ps4/openorbis/ps4vars.sh
           if [ "${{ inputs.opt_level }}" = "no-checkheap-thinlto" ]; then
             export EXTRA_CFLAGS="-march=btver2 -O3 -flto=thin"
           elif [ "${{ inputs.opt_level }}" = "btver2-o3" ]; then
