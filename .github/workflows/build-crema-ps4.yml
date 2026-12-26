@@ -12,19 +12,20 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Cache PacBrew & ccache
+      - name: Cache PacBrew, sysroot, Mesa & ccache
         uses: actions/cache@v4
         with:
           path: |
             /opt/pacbrew
+            /home/runner/cemups4-build
             ~/.cache/ccache
-          key: crema-pacbrew-v1-${{ hashFiles('scripts/build-*.sh', 'toolchain/**') }}
+          key: crema-full-v1-${{ inputs.opt_level }}-${{ hashFiles('scripts/build-*.sh', 'toolchain/**', 'patches/**') }}
 
       - name: Install host tools + PacBrew OpenOrbis + LLVM 21
         shell: bash
@@ -33,34 +34,55 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq pacman-package-manager makepkg libarchive-tools \
             build-essential autoconf libtool cmake ninja-build nasm git curl python3 \
-            glslang-tools lsb-release software-properties-common wget ccache
-
-          # Install LLVM/Clang/lld 21
+            python3-venv python3-mako meson glslang-tools lsb-release \
+            software-properties-common wget ccache pkg-config bison flex gperf
           if ! command -v clang-21 >/dev/null 2>&1; then
             wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
             chmod +x /tmp/llvm.sh
             sudo /tmp/llvm.sh 21
             sudo apt-get install -y -qq lld-21
           fi
-
-          # Install PacBrew OpenOrbis if not restored from cache
           if [ ! -f /opt/pacbrew/ps4/openorbis/ps4vars.sh ]; then
             echo -e "\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/" | sudo tee -a /etc/pacman.conf >/dev/null
             sudo pacman -Sy --noconfirm
             sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
           fi
 
-      - name: Build Crema (short stdout, full log archived)
+      - name: Bootstrap cemups4-build & build Cemu (short stdout)
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           source /opt/pacbrew/ps4/openorbis/ps4vars.sh
-          if [ "${{ inputs.opt_level }}" = "no-checkheap-thinlto" ]; then
-            export EXTRA_CFLAGS="-march=btver2 -O3 -flto=thin"
-          elif [ "${{ inputs.opt_level }}" = "btver2-o3" ]; then
-            export EXTRA_CFLAGS="-march=btver2 -O3"
-          fi
-          bash scripts/build-cemu.sh > /tmp/build.log 2>&1 || { tail -n 35 /tmp/build.log; exit 1; }
+          export PS4_BUILD_ROOT="$HOME/cemups4-build"
+          ln -sfn "$GITHUB_WORKSPACE" "$HOME/cemups4"
+          mkdir -p "$PS4_BUILD_ROOT/src" "$PS4_BUILD_ROOT/build" "$PS4_BUILD_ROOT/out" "$PS4_BUILD_ROOT/logs"
+
+          {
+            # 1. Cemu source at pinned commit + PS4 patch
+            if [ ! -d "$PS4_BUILD_ROOT/src/Cemu/.git" ]; then
+              git clone --filter=blob:none https://github.com/cemu-project/Cemu.git "$PS4_BUILD_ROOT/src/Cemu"
+              git -C "$PS4_BUILD_ROOT/src/Cemu" checkout cc6fea125a5d4f559c662d13c5f4af0b6dd0876f
+              git -C "$PS4_BUILD_ROOT/src/Cemu" apply "$GITHUB_WORKSPACE/patches/cemu-ps4.patch"
+            fi
+
+            # 2. Sysroot & libc++ 21
+            [ -d "$PS4_BUILD_ROOT/sysroot" ] || bash toolchain/prepare-sysroot.sh
+            [ -f "$PS4_BUILD_ROOT/sysroot/lib/libc++.a" ] || bash toolchain/build-libcxx.sh
+
+            # 3. Deps & Mesa (if not already cached)
+            bash scripts/build-deps.sh
+            [ -d "$PS4_BUILD_ROOT/build/mesa" ] || bash scripts/build-mesa.sh
+
+            # 4. Configure & build Cemu
+            if [ "${{ inputs.opt_level }}" = "no-checkheap-thinlto" ]; then
+              export EXTRA_CFLAGS="-march=btver2 -O3 -flto=thin"
+            elif [ "${{ inputs.opt_level }}" = "btver2-o3" ]; then
+              export EXTRA_CFLAGS="-march=btver2 -O3"
+            fi
+            bash scripts/configure-cemu.sh
+            bash scripts/build-cemu.sh
+          } > /tmp/build.log 2>&1 || { tail -n 35 /tmp/build.log; exit 1; }
+
           bash scripts/check-eboot.sh | tail -n 20
 
       - name: Upload full build log
